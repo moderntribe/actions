@@ -1,0 +1,149 @@
+name: 'Deploy (SSH release)'
+
+# TEMPLATE: copy to .github/workflows/deploy.yml in the consuming project and
+# edit every line marked "EDIT". See deploy/ssh-deploy/README.md for the full
+# list of inputs, secrets and variables.
+#
+# Manual only. Builds on the runner, then deploys over SSH using the
+# release-directory model. The build job never sees the SSH secrets; the deploy
+# job only unpacks the build artifact and deploys it.
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment
+        required: true
+        default: Production
+        type: choice
+        options: # EDIT: must match your GitHub Environment names
+          - Production
+          - Staging
+
+permissions:
+  contents: read
+
+# Shared with rollback.yml so a deploy and a rollback never run at the same time.
+concurrency:
+  group: ssh-deploy-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Build-time secrets (e.g. package registry tokens) live on the environment.
+    # SSH secrets are never referenced in this job.
+    environment: ${{ inputs.environment }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # EDIT: replace with your project's build. Everything the server needs
+      # (compiled assets, vendor/, etc.) must exist on the runner after this.
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: ./.nvmrc
+          cache: npm
+
+      - name: Build assets
+        run: |
+          npm ci
+          npm run dist
+
+      # Tar keeps symlinks and file modes, which upload-artifact would drop.
+      - name: Package build
+        run: |
+          tar -czf "$RUNNER_TEMP/build.tgz" \
+            --exclude=./.git --exclude=./node_modules --exclude=./auth.json .
+
+      - name: Upload build
+        uses: actions/upload-artifact@v7
+        with:
+          name: build
+          path: ${{ runner.temp }}/build.tgz
+          retention-days: 7
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Scopes the SSH secrets per site and records a tracked deployment.
+    environment: ${{ inputs.environment }}
+    steps:
+      - name: Download build
+        uses: actions/download-artifact@v8
+        with:
+          name: build
+
+      - name: Unpack build
+        run: |
+          mkdir site
+          tar -xzf build.tgz -C site
+
+      - name: Deploy over SSH
+        uses: moderntribe/actions/deploy/ssh-deploy@v1 # EDIT: pin to a release tag, e.g. @v1.4.0
+        with:
+          # Per-environment secrets / variables.
+          ssh-host: ${{ secrets.SSH_HOST }}
+          ssh-user: ${{ secrets.SSH_USER }}
+          ssh-key: ${{ secrets.SSH_KEY }}
+          ssh-port: ${{ secrets.SSH_PORT || '22' }}
+          known-hosts: ${{ vars.SSH_KNOWN_HOSTS }}
+          deploy-path: ${{ secrets.DEPLOY_PATH }}
+
+          source-dir: site
+          exclude-file: site/.deploy/deploy-exclude.txt # EDIT: rsync exclude list committed in your repo
+          keep-releases: 5
+
+          # Requested from the runner after the release is live. Staging fails
+          # the deploy on a bad response; Production also rolls back to the
+          # release that was live before. Leave HEALTH_CHECK_URL unset to skip.
+          health-check-url: ${{ vars.HEALTH_CHECK_URL }}
+          health-check-on-failure: ${{ inputs.environment == 'Production' && 'rollback' || 'fail' }}
+
+          # Runs ON THE SERVER inside the new release before it goes live.
+          # A failure aborts the deploy and leaves the current release in place.
+          # EDIT: replace with checks that suit your project, or remove.
+          verify-command: |
+            wp core is-installed
+            test -f .htaccess
+
+          # Runs ON THE SERVER in `current` after the flip. A failure only warns.
+          # EDIT: replace with your cache flush / rewrite rebuild, or remove.
+          post-deploy-command: |
+            wp rewrite flush
+            wp cache flush
+
+          # `src` is under <deploy-path>/shared, `dest` is relative to the release
+          # root. Each dest becomes a symlink to the persistent shared src.
+          # `uploads` is auto-created on the first deploy; other sources must exist
+          # on the server or be seeded below. EDIT for your project.
+          shared-items: |
+            uploads:wp-content/uploads
+            local-config.php:local-config.php
+
+          # First deploy only: copies a committed template to shared/<dest> when
+          # that file does not exist yet. Never overwrites an operator-edited file.
+          # Format is `dest:src` (src is a path on the runner). EDIT or remove.
+          shared-seeds: |
+            local-config.php:site/.deploy/config/local-config-deployssh.php
+
+  # Separate job so the webhook is never exposed alongside the SSH key.
+  # EDIT: remove if you do not use Slack notifications.
+  notify:
+    needs: [build, deploy]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: ${{ inputs.environment }}
+    steps:
+      - name: Slack Notification
+        uses: moderntribe/actions/utils/slack-message-deploy@v1
+        with:
+          branch: ${{ github.ref_name }}
+          environment: ${{ inputs.environment }}
+          slack_webhook_url: ${{ secrets.SLACK_WEBHOOK }}
+          app_url: ${{ vars.SITE_URL || format('{0}/{1}/actions/runs/{2}', github.server_url, github.repository, github.run_id) }}
+          gha_url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          status: ${{ contains(needs.*.result, 'cancelled') && 'cancelled' || contains(needs.*.result, 'failure') && 'failure' || 'success' }}
